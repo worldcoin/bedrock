@@ -1,5 +1,5 @@
 use bedrock_macros::{bedrock_error, bedrock_export};
-use dryoc::kdf::Kdf;
+use dryoc::kdf::StackKdf;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use rand::{rngs::OsRng, RngCore};
 use secrecy::{ExposeSecret, SecretBox};
@@ -183,16 +183,16 @@ impl RootKey {
             VersionedKey::V1(key) => key.to_owned(),
         };
 
-        let mut key = Kdf::from_parts(base_key_material, Self::CONTEXT);
+        let key = StackKdf::from_parts(base_key_material.into(), Self::CONTEXT.into());
         base_key_material.zeroize();
 
-        let mut subkey: [u8; 32] = key
+        let mut subkey: dryoc::kdf::Key = key
             .derive_subkey(subkey_id)
             .map_err(|e| RootKeyError::KeyDerivation(e.to_string()))?;
 
-        let secret_box = SecretBox::new(Box::new(subkey));
+        let subkey_bytes: &[u8; KEY_LENGTH] = subkey.as_ref();
+        let secret_box = SecretBox::new(Box::new(*subkey_bytes));
         subkey.zeroize();
-        key.zeroize();
         Ok(secret_box)
     }
 
