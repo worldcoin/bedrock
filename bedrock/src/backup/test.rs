@@ -1874,11 +1874,12 @@ fn test_unpack_writes_files_and_manifest() {
 
 /// Seals `files` into a backup and returns the arguments
 /// `decrypt_and_unpack_sealed_backup` expects.
-fn seal_backup_for_unpacking(files: Vec<V0BackupFile>) -> (Vec<u8>, String, String) {
-    let unsealed = BackupFormat::V0(V0Backup {
-        root_secret: RootKey::new_random(),
-        files,
-    });
+fn seal_backup_for_unpacking(
+    files: Vec<V0BackupFile>,
+) -> (Vec<u8>, String, String, String) {
+    let root_secret = RootKey::new_random();
+    let account = BackupManager::backup_account(&root_secret).unwrap();
+    let unsealed = BackupFormat::V0(V0Backup { root_secret, files });
     let unsealed_bytes = unsealed.to_bytes().unwrap();
 
     let backup_sk = SecretKey::generate(&mut rand::thread_rng());
@@ -1897,7 +1898,32 @@ fn seal_backup_for_unpacking(files: Vec<V0BackupFile>) -> (Vec<u8>, String, Stri
         sealed,
         hex::encode(encrypted_backup_keypair),
         hex::encode(factor_sk.to_bytes()),
+        account.id,
     )
+}
+
+#[test]
+fn reads_only_the_requested_accounts_orb_package() {
+    let path = "orb/encrypted-package-current";
+    let file = V0BackupFile {
+        data: vec![42],
+        checksum: *blake3::hash(&[42]).as_bytes(),
+        path: path.into(),
+        designator: BackupFileDesignator::OrbPkg,
+    };
+    let (sealed, keypair, factor, account) = seal_backup_for_unpacking(vec![file]);
+    let read = |account: String, path: &str| {
+        BackupManager::new().read_backed_up_orb_package(
+            &sealed,
+            keypair.clone(),
+            factor.clone(),
+            account,
+            path.into(),
+        )
+    };
+    assert!(read("other".into(), path).is_err());
+    assert!(read(account.clone(), "other").is_err());
+    assert_eq!(read(account, path).unwrap(), [42]);
 }
 
 /// A backup payload carries attacker-controlled paths. One the filesystem refuses must
@@ -1928,7 +1954,7 @@ fn test_unpack_rejects_the_whole_payload_on_an_unusable_path() {
                 designator: BackupFileDesignator::DocumentPkg,
             },
         ];
-        let (sealed, keypair, factor) = seal_backup_for_unpacking(files);
+        let (sealed, keypair, factor, _) = seal_backup_for_unpacking(files);
 
         let result = manager.decrypt_and_unpack_sealed_backup(
             &sealed,
@@ -1973,7 +1999,7 @@ fn test_unpack_rejects_two_entries_resolving_to_one_file() {
                 designator: BackupFileDesignator::DocumentPkg,
             },
         ];
-        let (sealed, keypair, factor) = seal_backup_for_unpacking(files);
+        let (sealed, keypair, factor, _) = seal_backup_for_unpacking(files);
 
         let result = manager.decrypt_and_unpack_sealed_backup(
             &sealed,

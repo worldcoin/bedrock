@@ -226,34 +226,11 @@ impl BackupManager {
     ) -> Result<DecryptedBackup, BackupError> {
         crate::info!("Decrypting sealed backup with factor: {factor_type:?}");
 
-        if sealed_backup_data.is_empty() {
-            return Err(BackupError::InvalidSealedBackupError);
-        }
-
-        // Decode factor secret
-        let factor_secret_bytes = hex::decode(factor_secret)
-            .map_err(|_| BackupError::DecodeFactorSecretError)?;
-        if factor_secret_bytes.len() != 32 {
-            return Err(BackupError::InvalidFactorSecretLengthError);
-        }
-        let factor_secret_key = SecretKey::from_slice(&factor_secret_bytes)
-            .map_err(|_| BackupError::DecodeFactorSecretError)?;
-
-        // Decrypt `EncryptedBackupKeypair` (from Factor Secret)
-        let encrypted_backup_keypair_bytes = hex::decode(encrypted_backup_keypair)
-            .map_err(|_| BackupError::DecodeBackupKeypairError)?;
-        let backup_keypair_bytes = factor_secret_key
-            .unseal(&encrypted_backup_keypair_bytes)
-            .map_err(|_| BackupError::DecryptBackupKeypairError)?;
-        let backup_secret_key = SecretKey::from_slice(&backup_keypair_bytes)
-            .map_err(|_| BackupError::DecodeBackupKeypairError)?;
-
-        // Decrypt the Sealed Backup
-        let unsealed_backup = backup_secret_key
-            .unseal(sealed_backup_data)
-            .map_err(|_| BackupError::DecryptBackupError)?;
-
-        let unsealed_backup = BackupFormat::from_bytes(&unsealed_backup)?;
+        let (unsealed_backup, backup_secret_key) = Self::decrypt_backup(
+            sealed_backup_data,
+            encrypted_backup_keypair,
+            factor_secret,
+        )?;
 
         crate::info!("Backup successfully decrypted, initiating unpacking.");
 
@@ -274,6 +251,43 @@ impl BackupManager {
                 ),
             }),
         }
+    }
+
+    /// Reads one Orb package for the signed-in backup account without changing local files.
+    ///
+    /// # Errors
+    /// Returns an error for decryption, account, checksum, or ambiguous package failures.
+    pub fn read_backed_up_orb_package(
+        &self,
+        sealed_backup_data: &[u8],
+        encrypted_backup_keypair: String,
+        factor_secret: String,
+        expected_backup_account_id: String,
+        package_path: String,
+    ) -> Result<Vec<u8>, BackupError> {
+        let (BackupFormat::V0(backup), _) = Self::decrypt_backup(
+            sealed_backup_data,
+            encrypted_backup_keypair,
+            factor_secret,
+        )?;
+        if Self::backup_account(&backup.root_secret)?.id != expected_backup_account_id {
+            return Err(BackupError::InvalidFileForBackup(
+                "backup account mismatch".into(),
+            ));
+        }
+        let mut matches = backup.files.into_iter().filter(|file| {
+            file.designator == BackupFileDesignator::OrbPkg && file.path == package_path
+        });
+        let file = matches
+            .next()
+            .filter(|_| matches.next().is_none())
+            .ok_or_else(|| {
+                BackupError::InvalidFileForBackup(
+                    "expected one matching Orb package".into(),
+                )
+            })?;
+        file.validate_checksum()?;
+        Ok(file.data)
     }
 
     /// Adds new factor by re-encrypting the backup keypair (not the backup itself!)
@@ -741,6 +755,43 @@ impl BackupManager {
             id: format!("backup_account_{public_key}"),
             public_key,
         })
+    }
+
+    fn decrypt_backup(
+        sealed_backup_data: &[u8],
+        encrypted_backup_keypair: String,
+        factor_secret: String,
+    ) -> Result<(BackupFormat, SecretKey), BackupError> {
+        if sealed_backup_data.is_empty() {
+            return Err(BackupError::InvalidSealedBackupError);
+        }
+
+        // Decode factor secret
+        let factor_secret_bytes = hex::decode(factor_secret)
+            .map_err(|_| BackupError::DecodeFactorSecretError)?;
+        if factor_secret_bytes.len() != 32 {
+            return Err(BackupError::InvalidFactorSecretLengthError);
+        }
+        let factor_secret_key = SecretKey::from_slice(&factor_secret_bytes)
+            .map_err(|_| BackupError::DecodeFactorSecretError)?;
+
+        // Decrypt `EncryptedBackupKeypair` (from Factor Secret)
+        let encrypted_backup_keypair_bytes = hex::decode(encrypted_backup_keypair)
+            .map_err(|_| BackupError::DecodeBackupKeypairError)?;
+        let backup_keypair_bytes = factor_secret_key
+            .unseal(&encrypted_backup_keypair_bytes)
+            .map_err(|_| BackupError::DecryptBackupKeypairError)?;
+        let backup_secret_key = SecretKey::from_slice(&backup_keypair_bytes)
+            .map_err(|_| BackupError::DecodeBackupKeypairError)?;
+
+        // Decrypt the Sealed Backup
+        let unsealed_backup = backup_secret_key
+            .unseal(sealed_backup_data)
+            .map_err(|_| BackupError::DecryptBackupError)?;
+
+        let unsealed_backup = BackupFormat::from_bytes(&unsealed_backup)?;
+
+        Ok((unsealed_backup, backup_secret_key))
     }
 
     fn unpack_backup_to_filesystem(
