@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/worldcoin/bedrock/compare/0.8.1...0.8.2) - 2026-12-08
+
+### Added
+
+- *(backup)* restore one designator's files from a sealed backup ([#506](https://github.com/worldcoin/bedrock/pull/506))
+
+### Other
+
+- address cargo-deny advisories from dryoc, url & curve25519-dalek ([#514](https://github.com/worldcoin/bedrock/pull/514))
+
 ## [0.8.1](https://github.com/worldcoin/bedrock/compare/0.8.0...0.8.1) - 2026-11-19
 
 ### Added
