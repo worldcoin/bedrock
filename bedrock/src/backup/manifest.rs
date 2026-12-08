@@ -512,18 +512,32 @@ impl ManifestManager {
             return Ok(());
         }
 
-        let BackupManifest::V0(contents) = &manifest;
+        self.upload_and_save_manifest(root, &pk, &manifest, remote_hash, new_hash)
+            .await
+    }
+
+    pub(crate) async fn upload_and_save_manifest(
+        &self,
+        root: RootKey,
+        pk: &PublicKey,
+        manifest: &BackupManifest,
+        parent_hash: [u8; 32],
+        new_hash: [u8; 32],
+    ) -> Result<(), BackupError> {
+        let BackupManifest::V0(contents) = manifest;
         let files = self.build_unsealed_backup_files_from_manifest(contents)?;
         let unsealed_backup = V0Backup::new(root, files).to_bytes()?;
         let sealed_backup =
-            BackupManager::seal_backup_with_public_key(&unsealed_backup, &pk)?;
+            BackupManager::seal_backup_with_public_key(&unsealed_backup, pk)?;
+
         BackupServiceClient::sync(
-            hex::encode(remote_hash),
+            hex::encode(parent_hash),
             hex::encode(new_hash),
             sealed_backup,
         )
         .await?;
-        self.write_manifest(&manifest)?;
+
+        self.write_manifest(manifest)?;
         if let Err(error) = ClientEventsReporter::new().sync_base_report_with_manifest()
         {
             crate::warn!(
@@ -606,7 +620,7 @@ impl ManifestManager {
         Ok(())
     }
 
-    async fn send_sync_event(result: &Result<(), BackupError>) {
+    pub(crate) async fn send_sync_event(result: &Result<(), BackupError>) {
         if let Err(e) = ClientEventsReporter::new()
             .send_event(
                 BackupReportEventKind::Sync,

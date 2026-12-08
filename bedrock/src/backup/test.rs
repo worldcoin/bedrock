@@ -7,7 +7,7 @@ use crate::backup::service_client::{
     SyncSubmitRequest,
 };
 use crate::backup::FactorType;
-use crate::backup::{BackupFileDesignator, BackupManager};
+use crate::backup::{BackupError, BackupFileDesignator, BackupManager};
 use crate::primitives::filesystem::{
     init_test_filesystem, unscoped_filesystem, ScopedFileSystem,
 };
@@ -2068,6 +2068,558 @@ fn test_unpack_writes_files_and_manifest_unicode() {
     assert!(paths.contains("orb_pkg/personal_custody/résumé-αβγ.bin"));
     assert!(paths.contains("document_pkg/İstanbul/ŞĞÜ-çö.bin"));
     assert!(paths.contains("document_pkg/ไทย/บีน.bin"));
+}
+
+fn backup_file(
+    designator: BackupFileDesignator,
+    path: &str,
+    data: &[u8],
+) -> V0BackupFile {
+    V0BackupFile {
+        data: data.to_vec(),
+        checksum: blake3::hash(data).as_bytes().to_owned(),
+        path: path.to_string(),
+        designator,
+    }
+}
+
+fn manifest_entry_for(
+    designator: BackupFileDesignator,
+    path: &str,
+    data: &[u8],
+) -> V0BackupManifestEntry {
+    V0BackupManifestEntry {
+        designator,
+        file_path: path.to_string(),
+        checksum_hex: hex::encode(blake3::hash(data).as_bytes()),
+    }
+}
+
+fn write_local_manifest(entries: Vec<V0BackupManifestEntry>) -> BackupManifest {
+    let manifest = BackupManifest::V0(V0BackupManifest { files: entries });
+    ManifestManager::new().write_manifest(&manifest).unwrap();
+    manifest
+}
+
+fn read_local_manifest() -> BackupManifest {
+    serde_json::from_slice(&read_manifest_bytes("backup_manager")).unwrap()
+}
+
+fn designator_restore_backup(
+    files: Vec<V0BackupFile>,
+) -> (Vec<u8>, String, String, String) {
+    let entries = files
+        .iter()
+        .map(|file| manifest_entry_for(file.designator.clone(), &file.path, &file.data))
+        .collect();
+
+    let backup_hash =
+        compute_manifest_hash(&BackupManifest::V0(V0BackupManifest { files: entries }));
+
+    let (sealed, keypair, factor) = seal_backup_for_unpacking(files);
+    (sealed, keypair, factor, backup_hash)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_restores_only_that_designator_and_syncs_merged_manifest(
+) {
+    let api = init_test_globals();
+    api.reset();
+    let fs = unscoped_filesystem();
+    let orb_path = "designator_restore/orb_pkg/encrypted-package-a.dat";
+    let document_path = "designator_restore/document_pkg/doc.dat";
+    let vault_path = "designator_restore/vault/export.json";
+    let stale_orb_path = "designator_restore/orb_pkg/encrypted-package-old.dat";
+
+    fs.write_file(document_path, b"newer-local-document")
+        .unwrap();
+
+    fs.write_file(vault_path, b"newer-local-vault").unwrap();
+
+    let kept_entries = || {
+        vec![
+            manifest_entry_for(
+                BackupFileDesignator::DocumentPkg,
+                document_path,
+                b"newer-local-document",
+            ),
+            manifest_entry_for(
+                BackupFileDesignator::CredentialVault,
+                vault_path,
+                b"newer-local-vault",
+            ),
+        ]
+    };
+
+    let mut local_entries = kept_entries();
+    local_entries.push(manifest_entry_for(
+        BackupFileDesignator::OrbPkg,
+        stale_orb_path,
+        b"missing-on-disk",
+    ));
+    write_local_manifest(local_entries);
+
+    let (sealed, keypair, factor, backup_hash) = designator_restore_backup(vec![
+        backup_file(BackupFileDesignator::OrbPkg, orb_path, b"backed-up-orb"),
+        backup_file(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"older-backed-up-document",
+        ),
+        backup_file(
+            BackupFileDesignator::CredentialVault,
+            vault_path,
+            b"older-backed-up-vault",
+        ),
+    ]);
+
+    api.set_remote_hash(backup_hash.clone());
+
+    BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(fs.read_file(orb_path).unwrap(), b"backed-up-orb");
+    assert_eq!(
+        fs.read_file(document_path).unwrap(),
+        b"newer-local-document"
+    );
+    assert_eq!(fs.read_file(vault_path).unwrap(), b"newer-local-vault");
+
+    let mut expected_entries = kept_entries();
+    expected_entries.push(manifest_entry_for(
+        BackupFileDesignator::OrbPkg,
+        orb_path,
+        b"backed-up-orb",
+    ));
+
+    let expected_manifest = BackupManifest::V0(V0BackupManifest {
+        files: expected_entries,
+    });
+
+    assert_eq!(read_local_manifest(), expected_manifest);
+
+    let state = api.state.lock().unwrap().clone();
+    let last_sync = state.last_sync.expect("merged manifest should be synced");
+    assert_eq!(state.sync_count, 1);
+    assert_eq!(last_sync.current_manifest_hash, backup_hash);
+    assert_eq!(
+        last_sync.new_manifest_hash,
+        compute_manifest_hash(&expected_manifest)
+    );
+
+    let orb_files = ManifestManager::new()
+        .list_files(BackupFileDesignator::OrbPkg)
+        .await
+        .unwrap();
+
+    assert_eq!(orb_files, vec![orb_path.to_string()]);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_requires_a_local_manifest() {
+    let api = init_test_globals();
+    api.reset();
+    ManifestManager::new().danger_delete_manifest().unwrap();
+    let orb_path = "designator_restore_no_manifest/orb_pkg/encrypted-package-a.dat";
+    let (sealed, keypair, factor, backup_hash) =
+        designator_restore_backup(vec![backup_file(
+            BackupFileDesignator::OrbPkg,
+            orb_path,
+            b"backed-up-orb",
+        )]);
+
+    api.set_remote_hash(backup_hash);
+
+    let result = BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(BackupError::ManifestNotFound)),
+        "{result:?}"
+    );
+
+    assert!(!unscoped_filesystem().file_exists(orb_path).unwrap());
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_rejects_a_path_owned_by_another_designator() {
+    let api = init_test_globals();
+    api.reset();
+    let fs = unscoped_filesystem();
+    let shared_path = "designator_restore_collision/shared.dat";
+    fs.write_file(shared_path, b"local-document").unwrap();
+
+    let local_manifest = write_local_manifest(vec![manifest_entry_for(
+        BackupFileDesignator::DocumentPkg,
+        shared_path,
+        b"local-document",
+    )]);
+
+    let (sealed, keypair, factor, backup_hash) =
+        designator_restore_backup(vec![backup_file(
+            BackupFileDesignator::OrbPkg,
+            "designator_restore_collision/SHARED.dat",
+            b"backed-up-orb",
+        )]);
+
+    api.set_remote_hash(backup_hash);
+
+    let result = BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await;
+
+    let Err(err) = result else {
+        panic!("expected the colliding path to be rejected");
+    };
+
+    assert!(err.to_string().contains("Invalid file for backup"), "{err}");
+    assert_eq!(fs.read_file(shared_path).unwrap(), b"local-document");
+    assert_eq!(read_local_manifest(), local_manifest);
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_rejects_an_alias_of_a_path_owned_by_another_designator()
+{
+    let api = init_test_globals();
+    api.reset();
+    let fs = unscoped_filesystem();
+    let shared_path = "designator_restore_alias/docs/shared.dat";
+    fs.write_file(shared_path, b"local-document").unwrap();
+
+    let local_manifest = write_local_manifest(vec![manifest_entry_for(
+        BackupFileDesignator::DocumentPkg,
+        shared_path,
+        b"local-document",
+    )]);
+
+    for alias in [
+        "designator_restore_alias/./docs/shared.dat",
+        "designator_restore_alias//docs/shared.dat",
+    ] {
+        let (sealed, keypair, factor, backup_hash) =
+            designator_restore_backup(vec![backup_file(
+                BackupFileDesignator::OrbPkg,
+                alias,
+                b"backed-up-orb",
+            )]);
+
+        api.set_remote_hash(backup_hash);
+
+        let result = BackupManager::new()
+            .decrypt_and_unpack_sealed_backup_designator(
+                sealed,
+                keypair,
+                factor,
+                FactorType::Prf,
+                BackupFileDesignator::OrbPkg,
+            )
+            .await;
+
+        let Err(err) = result else {
+            panic!("expected the aliased path {alias} to be rejected");
+        };
+
+        assert!(err.to_string().contains("Invalid file for backup"), "{err}");
+        assert_eq!(fs.read_file(shared_path).unwrap(), b"local-document");
+        assert_eq!(read_local_manifest(), local_manifest);
+    }
+
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_without_backup_files_drops_local_entries() {
+    let api = init_test_globals();
+    api.reset();
+    let fs = unscoped_filesystem();
+    let document_path = "designator_restore_empty/document_pkg/doc.dat";
+    fs.write_file(document_path, b"local-document").unwrap();
+
+    let document_entry = || {
+        manifest_entry_for(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"local-document",
+        )
+    };
+
+    write_local_manifest(vec![
+        document_entry(),
+        manifest_entry_for(
+            BackupFileDesignator::OrbPkg,
+            "designator_restore_empty/orb_pkg/gone.dat",
+            b"gone",
+        ),
+    ]);
+
+    let (sealed, keypair, factor, backup_hash) =
+        designator_restore_backup(vec![backup_file(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"older-backed-up-document",
+        )]);
+
+    api.set_remote_hash(backup_hash);
+
+    BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await
+        .unwrap();
+
+    let expected_manifest = BackupManifest::V0(V0BackupManifest {
+        files: vec![document_entry()],
+    });
+
+    assert_eq!(fs.read_file(document_path).unwrap(), b"local-document");
+    assert_eq!(read_local_manifest(), expected_manifest);
+    assert_eq!(
+        api.state.lock().unwrap().remote_manifest_hash_hex,
+        Some(compute_manifest_hash(&expected_manifest))
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_rejects_a_backup_that_is_not_the_remote_head() {
+    let api = init_test_globals();
+    api.reset();
+    let fs = unscoped_filesystem();
+    let orb_path = "designator_restore_stale/orb_pkg/encrypted-package-a.dat";
+
+    let local_manifest = write_local_manifest(vec![]);
+
+    let (sealed, keypair, factor, _) = designator_restore_backup(vec![backup_file(
+        BackupFileDesignator::OrbPkg,
+        orb_path,
+        b"older-backed-up-orb",
+    )]);
+
+    api.set_remote_hash(hex::encode([7_u8; 32]));
+
+    let result = BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(BackupError::RemoteAheadStaleError)),
+        "{result:?}"
+    );
+
+    assert!(!fs.file_exists(orb_path).unwrap());
+    assert_eq!(read_local_manifest(), local_manifest);
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_keeps_the_old_manifest_when_sync_fails_and_can_retry() {
+    let api = init_test_globals();
+    api.reset();
+    let orb_path = "designator_restore_sync_error/orb_pkg/encrypted-package-a.dat";
+    let document_path = "designator_restore_sync_error/document_pkg/doc.dat";
+    unscoped_filesystem()
+        .write_file(document_path, b"local-document")
+        .unwrap();
+
+    let document_entry = || {
+        manifest_entry_for(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"local-document",
+        )
+    };
+
+    let local_manifest = write_local_manifest(vec![document_entry()]);
+
+    let files = vec![backup_file(
+        BackupFileDesignator::OrbPkg,
+        orb_path,
+        b"backed-up-orb",
+    )];
+
+    let (sealed, keypair, factor, backup_hash) = designator_restore_backup(files);
+
+    api.set_remote_hash(backup_hash);
+    api.set_sync_error_bad_status(503, b"unavailable".to_vec());
+
+    let result = BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed.clone(),
+            keypair.clone(),
+            factor.clone(),
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(read_local_manifest(), local_manifest);
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+
+    BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await
+        .unwrap();
+
+    let expected_manifest = BackupManifest::V0(V0BackupManifest {
+        files: vec![
+            document_entry(),
+            manifest_entry_for(
+                BackupFileDesignator::OrbPkg,
+                orb_path,
+                b"backed-up-orb",
+            ),
+        ],
+    });
+
+    assert_eq!(read_local_manifest(), expected_manifest);
+    assert_eq!(api.state.lock().unwrap().sync_count, 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_accepts_a_remote_already_at_the_merged_manifest() {
+    let api = init_test_globals();
+    api.reset();
+    let document_path = "designator_restore_lost_response/document_pkg/doc.dat";
+    let orb_path = "designator_restore_lost_response/orb_pkg/encrypted-package-a.dat";
+    unscoped_filesystem()
+        .write_file(document_path, b"newer-local-document")
+        .unwrap();
+
+    let document_entry = || {
+        manifest_entry_for(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"newer-local-document",
+        )
+    };
+
+    write_local_manifest(vec![document_entry()]);
+
+    let (sealed, keypair, factor, _) = designator_restore_backup(vec![
+        backup_file(BackupFileDesignator::OrbPkg, orb_path, b"backed-up-orb"),
+        backup_file(
+            BackupFileDesignator::DocumentPkg,
+            document_path,
+            b"older-backed-up-document",
+        ),
+    ]);
+
+    let expected_manifest = BackupManifest::V0(V0BackupManifest {
+        files: vec![
+            document_entry(),
+            manifest_entry_for(
+                BackupFileDesignator::OrbPkg,
+                orb_path,
+                b"backed-up-orb",
+            ),
+        ],
+    });
+
+    api.set_remote_hash(compute_manifest_hash(&expected_manifest));
+
+    BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(read_local_manifest(), expected_manifest);
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_designator_unpack_without_a_remote_backup_only_saves_locally() {
+    let api = init_test_globals();
+    api.reset();
+    let orb_path = "designator_restore_no_remote/orb_pkg/encrypted-package-a.dat";
+
+    write_local_manifest(vec![]);
+
+    let (sealed, keypair, factor, _) = designator_restore_backup(vec![backup_file(
+        BackupFileDesignator::OrbPkg,
+        orb_path,
+        b"backed-up-orb",
+    )]);
+
+    api.set_no_remote_backup();
+
+    BackupManager::new()
+        .decrypt_and_unpack_sealed_backup_designator(
+            sealed,
+            keypair,
+            factor,
+            FactorType::Prf,
+            BackupFileDesignator::OrbPkg,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        read_local_manifest(),
+        BackupManifest::V0(V0BackupManifest {
+            files: vec![manifest_entry_for(
+                BackupFileDesignator::OrbPkg,
+                orb_path,
+                b"backed-up-orb",
+            )],
+        })
+    );
+
+    assert_eq!(api.state.lock().unwrap().sync_count, 0);
 }
 
 #[test]
