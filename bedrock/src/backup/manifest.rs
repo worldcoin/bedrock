@@ -3,6 +3,8 @@
 //! The backup manifest is a local file-based system that any module can set to describe which files should
 //! be included in the backup.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use bedrock_macros::bedrock_export;
 use chrono::Utc;
@@ -22,6 +24,7 @@ use crate::backup::{
 use crate::primitives::filesystem::{
     unscoped_filesystem, FileSystemError, ScopedFileSystem,
 };
+use crate::primitives::logger::{log_message_with_attributes, LogLevel};
 use crate::root_key::RootKey;
 
 static DEFAULT_DIGEST_HEX: OnceCell<String> = OnceCell::new();
@@ -382,42 +385,17 @@ impl ManifestManager {
         let fs = unscoped_filesystem();
         for entry in &manifest.files {
             let rel = Self::normalize_input_path(&entry.file_path);
-            let data = fs.read_file(rel).map_err(|e| {
-                let msg =
-                    format!("Failed to load file from {:?}: {e}", entry.designator);
-                if entry.designator == BackupFileDesignator::FacePkg {
-                    let (storage_layout, package_version) =
-                        Self::face_pcp_log_fields(rel);
-                    let (file_read_failure, error_message) = match &e {
-                        FileSystemError::FileDoesNotExist => {
-                            ("not_found", "requested file does not exist")
-                        }
-                        FileSystemError::IoFailure(_) => {
-                            ("io_error", "filesystem I/O failure")
-                        }
-                        FileSystemError::NotInitialized => {
-                            ("not_initialized", "filesystem not initialized")
-                        }
-                        FileSystemError::InvalidPath(_) => {
-                            ("invalid_path", "invalid file path")
-                        }
-                    };
-                    crate::error!(
-                        designator = entry.designator,
-                        storage_layout = storage_layout,
-                        package_version = package_version,
-                        file_read_failure = file_read_failure,
-                        error_message = error_message,
-                        "Failed to load file for backup"
-                    );
-                } else {
-                    crate::error!(
-                        designator = entry.designator,
-                        error_message = e,
-                        "Failed to load file for backup"
-                    );
-                }
-                BackupError::InvalidFileForBackup(msg)
+            let data = fs.read_file(rel).map_err(|error| {
+                Self::log_file_read_failure(
+                    &entry.designator,
+                    rel,
+                    "build_backup",
+                    &error,
+                );
+                BackupError::InvalidFileForBackup(format!(
+                    "Failed to load file from {:?}: {error}",
+                    entry.designator
+                ))
             })?;
 
             // Validate checksum matches manifest
@@ -501,16 +479,23 @@ impl ManifestManager {
 
     /// Computes both checksum hex and size (bytes) for a given file path using the raw filesystem.
     fn checksum_and_size_for_file(
+        designator: &BackupFileDesignator,
         file_path: &str,
     ) -> Result<(String, u64), BackupError> {
         let fs = unscoped_filesystem();
         let normalized = Self::normalize_input_path(file_path);
         fs.calculate_checksum_and_size(normalized)
             .map(|(checksum, size)| (hex::encode(checksum), size))
-            .map_err(|e| {
-                let msg = format!("Failed to load file: {e}");
-                crate::error!("{msg}");
-                BackupError::InvalidFileForBackup(msg)
+            .map_err(|error| {
+                Self::log_file_read_failure(
+                    designator,
+                    normalized,
+                    "checksum_for_manifest",
+                    &error,
+                );
+                BackupError::InvalidFileForBackup(format!(
+                    "Failed to load file: {error}"
+                ))
             })
     }
 
@@ -606,26 +591,23 @@ impl ManifestManager {
                         .iter()
                         .position(|entry| entry.file_path == path)
                     else {
-                        if designator == BackupFileDesignator::FacePkg {
-                            Self::log_face_pcp_conditional_removal(
-                                path,
-                                "entry_missing",
-                            );
-                        }
+                        Self::log_conditional_removal(
+                            &designator,
+                            path,
+                            "entry_missing",
+                        );
                         continue;
                     };
                     let entry = &manifest.files[index];
                     let designator_matches = entry.designator == designator;
                     let checksum_matches =
                         entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex);
-                    if designator == BackupFileDesignator::FacePkg {
-                        let outcome = match (designator_matches, checksum_matches) {
-                            (false, _) => "designator_mismatch",
-                            (true, false) => "checksum_mismatch",
-                            (true, true) => "matched",
-                        };
-                        Self::log_face_pcp_conditional_removal(path, outcome);
-                    }
+                    let outcome = match (designator_matches, checksum_matches) {
+                        (false, _) => "designator_mismatch",
+                        (true, false) => "checksum_mismatch",
+                        (true, true) => "matched",
+                    };
+                    Self::log_conditional_removal(&designator, path, outcome);
                     if !designator_matches || !checksum_matches {
                         return Err(BackupError::InvalidFileForBackup(
                             "Backup entry changed before conditional removal"
@@ -647,15 +629,66 @@ impl ManifestManager {
         Ok(())
     }
 
-    fn log_face_pcp_conditional_removal(path: &str, outcome: &str) {
-        let (storage_layout, package_version) = Self::face_pcp_log_fields(path);
-        crate::info!(
-            designator = BackupFileDesignator::FacePkg,
-            storage_layout = storage_layout,
-            package_version = package_version,
-            conditional_removal_outcome = outcome,
-            "Evaluated conditional removal of Face PCP backup entry"
+    fn log_conditional_removal(
+        designator: &BackupFileDesignator,
+        path: &str,
+        outcome: &str,
+    ) {
+        log_message_with_attributes(
+            LogLevel::Info,
+            format_args!("Evaluated conditional removal of backup entry"),
+            || {
+                let mut attributes = Self::file_log_attributes(designator, path);
+                attributes.insert(
+                    "conditional_removal_outcome".to_owned(),
+                    outcome.to_owned(),
+                );
+                attributes
+            },
         );
+    }
+
+    fn log_file_read_failure(
+        designator: &BackupFileDesignator,
+        path: &str,
+        operation: &str,
+        error: &FileSystemError,
+    ) {
+        let (failure, error_message) = match error {
+            FileSystemError::FileDoesNotExist => {
+                ("not_found", "requested file does not exist")
+            }
+            FileSystemError::IoFailure(_) => ("io_error", "filesystem I/O failure"),
+            FileSystemError::NotInitialized => {
+                ("not_initialized", "filesystem not initialized")
+            }
+            FileSystemError::InvalidPath(_) => ("invalid_path", "invalid file path"),
+        };
+        log_message_with_attributes(
+            LogLevel::Error,
+            format_args!("Failed to load file for backup"),
+            || {
+                let mut attributes = Self::file_log_attributes(designator, path);
+                attributes.insert("operation".to_owned(), operation.to_owned());
+                attributes.insert("file_read_failure".to_owned(), failure.to_owned());
+                attributes.insert("error_message".to_owned(), error_message.to_owned());
+                attributes
+            },
+        );
+    }
+
+    fn file_log_attributes(
+        designator: &BackupFileDesignator,
+        path: &str,
+    ) -> HashMap<String, String> {
+        let mut attributes =
+            HashMap::from([("designator".to_owned(), designator.to_string())]);
+        if *designator == BackupFileDesignator::FacePkg {
+            let (storage_layout, package_version) = Self::face_pcp_log_fields(path);
+            attributes.insert("storage_layout".to_owned(), storage_layout.to_owned());
+            attributes.insert("package_version".to_owned(), package_version);
+        }
+        attributes
     }
 
     fn face_pcp_log_fields(path: &str) -> (&'static str, String) {
@@ -691,7 +724,7 @@ impl ManifestManager {
         path: &str,
     ) -> Result<(), BackupError> {
         let path = Self::normalize_input_path(path);
-        let (checksum_hex, _) = Self::checksum_and_size_for_file(path)?;
+        let (checksum_hex, _) = Self::checksum_and_size_for_file(&designator, path)?;
         manifest.files.retain(|entry| entry.file_path != path);
         manifest.files.push(V0BackupManifestEntry {
             designator,
@@ -796,6 +829,32 @@ mod tests {
             ),
             ("unknown", "unknown".to_owned())
         );
+    }
+
+    #[test]
+    fn manifest_file_log_attributes_only_include_layout_for_face_pcp() {
+        use BackupFileDesignator as D;
+        let path =
+            format!("face-id-v1-{}/face_pcp/face-pcp-v2.tar.gz", "ab".repeat(32));
+        assert_eq!(
+            ManifestManager::file_log_attributes(&D::FacePkg, &path),
+            HashMap::from([
+                ("designator".to_owned(), "face_pkg".to_owned()),
+                ("storage_layout".to_owned(), "identity_scoped".to_owned()),
+                ("package_version".to_owned(), "2".to_owned()),
+            ])
+        );
+        for designator in [
+            D::OrbPkg,
+            D::DocumentPkg,
+            D::CredentialVault,
+            D::AnonymizedThirdPartyAnalytics,
+        ] {
+            assert_eq!(
+                ManifestManager::file_log_attributes(&designator, &path),
+                HashMap::from([("designator".to_owned(), designator.to_string())])
+            );
+        }
     }
 
     #[test]
