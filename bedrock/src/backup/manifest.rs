@@ -385,11 +385,38 @@ impl ManifestManager {
             let data = fs.read_file(rel).map_err(|e| {
                 let msg =
                     format!("Failed to load file from {:?}: {e}", entry.designator);
-                crate::error!(
-                    designator = entry.designator,
-                    error_message = e,
-                    "Failed to load file for backup"
-                );
+                if entry.designator == BackupFileDesignator::FacePkg {
+                    let (storage_layout, package_version) =
+                        Self::face_pcp_log_fields(rel);
+                    let (file_read_failure, error_message) = match &e {
+                        FileSystemError::FileDoesNotExist => {
+                            ("not_found", "requested file does not exist")
+                        }
+                        FileSystemError::IoFailure(_) => {
+                            ("io_error", "filesystem I/O failure")
+                        }
+                        FileSystemError::NotInitialized => {
+                            ("not_initialized", "filesystem not initialized")
+                        }
+                        FileSystemError::InvalidPath(_) => {
+                            ("invalid_path", "invalid file path")
+                        }
+                    };
+                    crate::error!(
+                        designator = entry.designator,
+                        storage_layout = storage_layout,
+                        package_version = package_version,
+                        file_read_failure = file_read_failure,
+                        error_message = error_message,
+                        "Failed to load file for backup"
+                    );
+                } else {
+                    crate::error!(
+                        designator = entry.designator,
+                        error_message = e,
+                        "Failed to load file for backup"
+                    );
+                }
                 BackupError::InvalidFileForBackup(msg)
             })?;
 
@@ -574,22 +601,38 @@ impl ManifestManager {
                     checksum_hex,
                 } => {
                     let path = Self::normalize_input_path(&path);
-                    if let Some(index) = manifest
+                    let Some(index) = manifest
                         .files
                         .iter()
                         .position(|entry| entry.file_path == path)
-                    {
-                        let entry = &manifest.files[index];
-                        if entry.designator != designator
-                            || !entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex)
-                        {
-                            return Err(BackupError::InvalidFileForBackup(
-                                "Backup entry changed before conditional removal"
-                                    .to_string(),
-                            ));
+                    else {
+                        if designator == BackupFileDesignator::FacePkg {
+                            Self::log_face_pcp_conditional_removal(
+                                path,
+                                "entry_missing",
+                            );
                         }
-                        manifest.files.remove(index);
+                        continue;
+                    };
+                    let entry = &manifest.files[index];
+                    let designator_matches = entry.designator == designator;
+                    let checksum_matches =
+                        entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex);
+                    if designator == BackupFileDesignator::FacePkg {
+                        let outcome = match (designator_matches, checksum_matches) {
+                            (false, _) => "designator_mismatch",
+                            (true, false) => "checksum_mismatch",
+                            (true, true) => "matched",
+                        };
+                        Self::log_face_pcp_conditional_removal(path, outcome);
                     }
+                    if !designator_matches || !checksum_matches {
+                        return Err(BackupError::InvalidFileForBackup(
+                            "Backup entry changed before conditional removal"
+                                .to_string(),
+                        ));
+                    }
+                    manifest.files.remove(index);
                 }
                 BackupFileChange::ReplaceFiles { designator, paths } => {
                     manifest
@@ -602,6 +645,44 @@ impl ManifestManager {
             }
         }
         Ok(())
+    }
+
+    fn log_face_pcp_conditional_removal(path: &str, outcome: &str) {
+        let (storage_layout, package_version) = Self::face_pcp_log_fields(path);
+        crate::info!(
+            designator = BackupFileDesignator::FacePkg,
+            storage_layout = storage_layout,
+            package_version = package_version,
+            conditional_removal_outcome = outcome,
+            "Evaluated conditional removal of Face PCP backup entry"
+        );
+    }
+
+    fn face_pcp_log_fields(path: &str) -> (&'static str, String) {
+        let mut components = path.splitn(4, '/');
+        let (storage_layout, file_name) = match (
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+        ) {
+            (Some("face_pcp"), Some(file_name), None, None) => ("legacy", file_name),
+            (Some(directory), Some("face_pcp"), Some(file_name), None)
+                if directory.strip_prefix("face-id-v1-").is_some_and(|suffix| {
+                    suffix.len() == 64
+                        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) =>
+            {
+                ("identity_scoped", file_name)
+            }
+            _ => return ("unknown", "unknown".to_owned()),
+        };
+        let package_version = file_name
+            .strip_prefix("face-pcp-v")
+            .and_then(|version| version.strip_suffix(".tar.gz"))
+            .and_then(|version| version.parse::<u32>().ok())
+            .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
+        (storage_layout, package_version)
     }
 
     fn put_file(
@@ -691,6 +772,30 @@ mod tests {
             file_path: path.to_string(),
             checksum_hex: hex::encode(blake3::hash(data).as_bytes()),
         }
+    }
+
+    #[test]
+    fn face_pcp_log_fields_include_only_layout_and_version() {
+        let scoped =
+            format!("face-id-v1-{}/face_pcp/face-pcp-v2.tar.gz", "ab".repeat(32));
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields(&scoped),
+            ("identity_scoped", "2".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields("face_pcp/face-pcp-v1.tar.gz"),
+            ("legacy", "1".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields("face_pcp/unrecognized.tar.gz"),
+            ("legacy", "unknown".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields(
+                "arbitrary-directory/face_pcp/face-pcp-v2.tar.gz"
+            ),
+            ("unknown", "unknown".to_owned())
+        );
     }
 
     #[test]
