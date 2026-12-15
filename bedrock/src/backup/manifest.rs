@@ -595,6 +595,7 @@ impl ManifestManager {
                             &designator,
                             path,
                             "entry_missing",
+                            LogLevel::Debug,
                         );
                         continue;
                     };
@@ -602,12 +603,13 @@ impl ManifestManager {
                     let designator_matches = entry.designator == designator;
                     let checksum_matches =
                         entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex);
-                    let outcome = match (designator_matches, checksum_matches) {
-                        (false, _) => "designator_mismatch",
-                        (true, false) => "checksum_mismatch",
-                        (true, true) => "matched",
+                    let (outcome, level) = match (designator_matches, checksum_matches)
+                    {
+                        (false, _) => ("designator_mismatch", LogLevel::Warn),
+                        (true, false) => ("checksum_mismatch", LogLevel::Warn),
+                        (true, true) => ("matched", LogLevel::Debug),
                     };
-                    Self::log_conditional_removal(&designator, path, outcome);
+                    Self::log_conditional_removal(&designator, path, outcome, level);
                     if !designator_matches || !checksum_matches {
                         return Err(BackupError::InvalidFileForBackup(
                             "Backup entry changed before conditional removal"
@@ -633,9 +635,10 @@ impl ManifestManager {
         designator: &BackupFileDesignator,
         path: &str,
         outcome: &str,
+        level: LogLevel,
     ) {
         log_message_with_attributes(
-            LogLevel::Info,
+            level,
             format_args!("Evaluated conditional removal of backup entry"),
             || {
                 let mut attributes = Self::file_log_attributes(designator, path);
@@ -794,6 +797,9 @@ pub enum BackupFileChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitives::filesystem::init_test_filesystem;
+    use crate::primitives::logger::{tests::global_capture, LogContext};
+    use serial_test::serial;
 
     fn mk_entry(
         designator: crate::backup::BackupFileDesignator,
@@ -855,6 +861,68 @@ mod tests {
                 HashMap::from([("designator".to_owned(), designator.to_string())])
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn conditional_removal_logs_outcomes_and_severity() {
+        let logger = global_capture();
+        let path = "face_pcp/face-pcp-v1.tar.gz";
+        let entry = mk_entry(BackupFileDesignator::FacePkg, path, b"legacy");
+        let checksum_hex = entry.checksum_hex.clone();
+        let wrong_designator = mk_entry(BackupFileDesignator::OrbPkg, path, b"legacy");
+        let wrong_checksum = mk_entry(BackupFileDesignator::FacePkg, path, b"other");
+
+        for (outcome, existing, rejected) in [
+            ("entry_missing", None, false),
+            ("designator_mismatch", Some(wrong_designator), true),
+            ("checksum_mismatch", Some(wrong_checksum), true),
+            ("matched", Some(entry), false),
+        ] {
+            let _context = LogContext::new(outcome);
+            let mut manifest = V0BackupManifest {
+                files: existing.into_iter().collect(),
+            };
+            let result = ManifestManager::apply_changes(
+                &mut manifest,
+                vec![BackupFileChange::RemoveIfChecksumMatches {
+                    designator: BackupFileDesignator::FacePkg,
+                    path: path.to_owned(),
+                    checksum_hex: checksum_hex.clone(),
+                }],
+            );
+            assert_eq!(result.is_err(), rejected, "{outcome}");
+            let (level, _, attributes) = logger.record(outcome);
+            assert!(
+                matches!(
+                    (level, rejected),
+                    (LogLevel::Warn, true) | (LogLevel::Debug, false)
+                ),
+                "wrong log level for {outcome}"
+            );
+            assert_eq!(attributes["conditional_removal_outcome"], outcome);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn checksum_for_missing_file_logs_not_found() {
+        init_test_filesystem();
+        let logger = global_capture();
+        let _context = LogContext::new("checksum_for_missing_file_logs_not_found");
+
+        let result = ManifestManager::checksum_and_size_for_file(
+            &BackupFileDesignator::CredentialVault,
+            "manifest_log_test/missing.bin",
+        );
+        assert!(matches!(result, Err(BackupError::InvalidFileForBackup(_))));
+        let (level, _, attributes) = logger.record(
+            "[checksum_for_missing_file_logs_not_found] Failed to load file for backup",
+        );
+        assert!(matches!(level, LogLevel::Error));
+        assert_eq!(attributes["designator"], "credential_vault");
+        assert_eq!(attributes["operation"], "checksum_for_manifest");
+        assert_eq!(attributes["file_read_failure"], "not_found");
     }
 
     #[test]
