@@ -653,7 +653,7 @@ fn log_level(level: Level) -> LogLevel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::pin::Pin;
@@ -667,7 +667,7 @@ mod tests {
 
     /// Captures fully formatted records, i.e. exactly what a host logger receives.
     #[derive(Default)]
-    struct CapturingLogger {
+    pub struct CapturingLogger {
         records: Mutex<Vec<Captured>>,
     }
 
@@ -693,7 +693,7 @@ mod tests {
                 .clear();
         }
 
-        fn record(&self, needle: &str) -> Captured {
+        pub fn record(&self, needle: &str) -> Captured {
             // Cloned out so the guard is released before any assertion can panic.
             let records = self
                 .records
@@ -720,7 +720,7 @@ mod tests {
     const PROBE: &str = "capture-probe";
 
     /// Installs [`CapturingLogger`] globally on first use and returns it emptied.
-    fn global_capture() -> &'static Arc<CapturingLogger> {
+    pub fn global_capture() -> &'static Arc<CapturingLogger> {
         let logger = GLOBAL.get_or_init(|| {
             let logger = Arc::new(CapturingLogger::default());
             set_logger(logger.clone());

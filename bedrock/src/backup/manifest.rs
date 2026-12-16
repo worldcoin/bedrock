@@ -3,6 +3,8 @@
 //! The backup manifest is a local file-based system that any module can set to describe which files should
 //! be included in the backup.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use bedrock_macros::bedrock_export;
 use chrono::Utc;
@@ -22,6 +24,7 @@ use crate::backup::{
 use crate::primitives::filesystem::{
     unscoped_filesystem, FileSystemError, ScopedFileSystem,
 };
+use crate::primitives::logger::{log_message_with_attributes, LogLevel};
 use crate::root_key::RootKey;
 
 static DEFAULT_DIGEST_HEX: OnceCell<String> = OnceCell::new();
@@ -382,15 +385,17 @@ impl ManifestManager {
         let fs = unscoped_filesystem();
         for entry in &manifest.files {
             let rel = Self::normalize_input_path(&entry.file_path);
-            let data = fs.read_file(rel).map_err(|e| {
-                let msg =
-                    format!("Failed to load file from {:?}: {e}", entry.designator);
-                crate::error!(
-                    designator = entry.designator,
-                    error_message = e,
-                    "Failed to load file for backup"
+            let data = fs.read_file(rel).map_err(|error| {
+                Self::log_file_read_failure(
+                    &entry.designator,
+                    rel,
+                    "build_backup",
+                    &error,
                 );
-                BackupError::InvalidFileForBackup(msg)
+                BackupError::InvalidFileForBackup(format!(
+                    "Failed to load file from {:?}: {error}",
+                    entry.designator
+                ))
             })?;
 
             // Validate checksum matches manifest
@@ -474,16 +479,23 @@ impl ManifestManager {
 
     /// Computes both checksum hex and size (bytes) for a given file path using the raw filesystem.
     fn checksum_and_size_for_file(
+        designator: &BackupFileDesignator,
         file_path: &str,
     ) -> Result<(String, u64), BackupError> {
         let fs = unscoped_filesystem();
         let normalized = Self::normalize_input_path(file_path);
         fs.calculate_checksum_and_size(normalized)
             .map(|(checksum, size)| (hex::encode(checksum), size))
-            .map_err(|e| {
-                let msg = format!("Failed to load file: {e}");
-                crate::error!("{msg}");
-                BackupError::InvalidFileForBackup(msg)
+            .map_err(|error| {
+                Self::log_file_read_failure(
+                    designator,
+                    normalized,
+                    "checksum_for_manifest",
+                    &error,
+                );
+                BackupError::InvalidFileForBackup(format!(
+                    "Failed to load file: {error}"
+                ))
             })
     }
 
@@ -574,22 +586,37 @@ impl ManifestManager {
                     checksum_hex,
                 } => {
                     let path = Self::normalize_input_path(&path);
-                    if let Some(index) = manifest
+                    let Some(index) = manifest
                         .files
                         .iter()
                         .position(|entry| entry.file_path == path)
+                    else {
+                        Self::log_conditional_removal(
+                            &designator,
+                            path,
+                            "entry_missing",
+                            LogLevel::Debug,
+                        );
+                        continue;
+                    };
+                    let entry = &manifest.files[index];
+                    let designator_matches = entry.designator == designator;
+                    let checksum_matches =
+                        entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex);
+                    let (outcome, level) = match (designator_matches, checksum_matches)
                     {
-                        let entry = &manifest.files[index];
-                        if entry.designator != designator
-                            || !entry.checksum_hex.eq_ignore_ascii_case(&checksum_hex)
-                        {
-                            return Err(BackupError::InvalidFileForBackup(
-                                "Backup entry changed before conditional removal"
-                                    .to_string(),
-                            ));
-                        }
-                        manifest.files.remove(index);
+                        (false, _) => ("designator_mismatch", LogLevel::Warn),
+                        (true, false) => ("checksum_mismatch", LogLevel::Warn),
+                        (true, true) => ("matched", LogLevel::Debug),
+                    };
+                    Self::log_conditional_removal(&designator, path, outcome, level);
+                    if !designator_matches || !checksum_matches {
+                        return Err(BackupError::InvalidFileForBackup(
+                            "Backup entry changed before conditional removal"
+                                .to_string(),
+                        ));
                     }
+                    manifest.files.remove(index);
                 }
                 BackupFileChange::ReplaceFiles { designator, paths } => {
                     manifest
@@ -604,13 +631,100 @@ impl ManifestManager {
         Ok(())
     }
 
+    fn log_conditional_removal(
+        designator: &BackupFileDesignator,
+        path: &str,
+        outcome: &str,
+        level: LogLevel,
+    ) {
+        log_message_with_attributes(
+            level,
+            format_args!("Evaluated conditional removal of backup entry"),
+            || {
+                let mut attributes = Self::file_log_attributes(designator, path);
+                attributes.insert(
+                    "conditional_removal_outcome".to_owned(),
+                    outcome.to_owned(),
+                );
+                attributes
+            },
+        );
+    }
+
+    fn log_file_read_failure(
+        designator: &BackupFileDesignator,
+        path: &str,
+        operation: &str,
+        error: &FileSystemError,
+    ) {
+        let failure = match error {
+            FileSystemError::FileDoesNotExist => "not_found",
+            FileSystemError::IoFailure(_) => "io_error",
+            FileSystemError::NotInitialized => "not_initialized",
+            FileSystemError::InvalidPath(_) => "invalid_path",
+        };
+        log_message_with_attributes(
+            LogLevel::Error,
+            format_args!("Failed to load file for backup"),
+            || {
+                let mut attributes = Self::file_log_attributes(designator, path);
+                attributes.insert("operation".to_owned(), operation.to_owned());
+                attributes.insert("file_read_failure".to_owned(), failure.to_owned());
+                // Filesystem read errors use path-free OS errors and fixed validation messages.
+                attributes.insert("error_message".to_owned(), error.to_string());
+                attributes
+            },
+        );
+    }
+
+    fn file_log_attributes(
+        designator: &BackupFileDesignator,
+        path: &str,
+    ) -> HashMap<String, String> {
+        let mut attributes =
+            HashMap::from([("designator".to_owned(), designator.to_string())]);
+        if *designator == BackupFileDesignator::FacePkg {
+            let (storage_layout, package_version) = Self::face_pcp_log_fields(path);
+            attributes.insert("storage_layout".to_owned(), storage_layout.to_owned());
+            attributes.insert("package_version".to_owned(), package_version);
+        }
+        attributes
+    }
+
+    fn face_pcp_log_fields(path: &str) -> (&'static str, String) {
+        let mut components = path.splitn(4, '/');
+        let (storage_layout, file_name) = match (
+            components.next(),
+            components.next(),
+            components.next(),
+            components.next(),
+        ) {
+            (Some("face_pcp"), Some(file_name), None, None) => ("legacy", file_name),
+            (Some(directory), Some("face_pcp"), Some(file_name), None)
+                if directory.strip_prefix("face-id-v1-").is_some_and(|suffix| {
+                    suffix.len() == 64
+                        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) =>
+            {
+                ("identity_scoped", file_name)
+            }
+            _ => return ("unknown", "unknown".to_owned()),
+        };
+        let package_version = file_name
+            .strip_prefix("face-pcp-v")
+            .and_then(|version| version.strip_suffix(".tar.gz"))
+            .and_then(|version| version.parse::<u32>().ok())
+            .map_or_else(|| "unknown".to_owned(), |version| version.to_string());
+        (storage_layout, package_version)
+    }
+
     fn put_file(
         manifest: &mut V0BackupManifest,
         designator: BackupFileDesignator,
         path: &str,
     ) -> Result<(), BackupError> {
         let path = Self::normalize_input_path(path);
-        let (checksum_hex, _) = Self::checksum_and_size_for_file(path)?;
+        let (checksum_hex, _) = Self::checksum_and_size_for_file(&designator, path)?;
         manifest.files.retain(|entry| entry.file_path != path);
         manifest.files.push(V0BackupManifestEntry {
             designator,
@@ -680,6 +794,9 @@ pub enum BackupFileChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitives::filesystem::init_test_filesystem;
+    use crate::primitives::logger::{tests::global_capture, LogContext};
+    use serial_test::serial;
 
     fn mk_entry(
         designator: crate::backup::BackupFileDesignator,
@@ -691,6 +808,145 @@ mod tests {
             file_path: path.to_string(),
             checksum_hex: hex::encode(blake3::hash(data).as_bytes()),
         }
+    }
+
+    #[test]
+    fn face_pcp_log_fields_include_only_layout_and_version() {
+        let scoped =
+            format!("face-id-v1-{}/face_pcp/face-pcp-v2.tar.gz", "ab".repeat(32));
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields(&scoped),
+            ("identity_scoped", "2".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields("face_pcp/face-pcp-v1.tar.gz"),
+            ("legacy", "1".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields("face_pcp/unrecognized.tar.gz"),
+            ("legacy", "unknown".to_owned())
+        );
+        assert_eq!(
+            ManifestManager::face_pcp_log_fields(
+                "arbitrary-directory/face_pcp/face-pcp-v2.tar.gz"
+            ),
+            ("unknown", "unknown".to_owned())
+        );
+    }
+
+    #[test]
+    fn manifest_file_log_attributes_only_include_layout_for_face_pcp() {
+        use BackupFileDesignator as D;
+        let path =
+            format!("face-id-v1-{}/face_pcp/face-pcp-v2.tar.gz", "ab".repeat(32));
+        assert_eq!(
+            ManifestManager::file_log_attributes(&D::FacePkg, &path),
+            HashMap::from([
+                ("designator".to_owned(), "face_pkg".to_owned()),
+                ("storage_layout".to_owned(), "identity_scoped".to_owned()),
+                ("package_version".to_owned(), "2".to_owned()),
+            ])
+        );
+        for designator in [
+            D::OrbPkg,
+            D::DocumentPkg,
+            D::CredentialVault,
+            D::AnonymizedThirdPartyAnalytics,
+        ] {
+            assert_eq!(
+                ManifestManager::file_log_attributes(&designator, &path),
+                HashMap::from([("designator".to_owned(), designator.to_string())])
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn conditional_removal_logs_outcomes_and_severity() {
+        let logger = global_capture();
+        let path = "face_pcp/face-pcp-v1.tar.gz";
+        let entry = mk_entry(BackupFileDesignator::FacePkg, path, b"legacy");
+        let checksum_hex = entry.checksum_hex.clone();
+        let wrong_designator = mk_entry(BackupFileDesignator::OrbPkg, path, b"legacy");
+        let wrong_checksum = mk_entry(BackupFileDesignator::FacePkg, path, b"other");
+
+        for (outcome, existing, rejected) in [
+            ("entry_missing", None, false),
+            ("designator_mismatch", Some(wrong_designator), true),
+            ("checksum_mismatch", Some(wrong_checksum), true),
+            ("matched", Some(entry), false),
+        ] {
+            let _context = LogContext::new(outcome);
+            let mut manifest = V0BackupManifest {
+                files: existing.into_iter().collect(),
+            };
+            let result = ManifestManager::apply_changes(
+                &mut manifest,
+                vec![BackupFileChange::RemoveIfChecksumMatches {
+                    designator: BackupFileDesignator::FacePkg,
+                    path: path.to_owned(),
+                    checksum_hex: checksum_hex.clone(),
+                }],
+            );
+            assert_eq!(result.is_err(), rejected, "{outcome}");
+            let (level, _, attributes) = logger.record(outcome);
+            assert!(
+                matches!(
+                    (level, rejected),
+                    (LogLevel::Warn, true) | (LogLevel::Debug, false)
+                ),
+                "wrong log level for {outcome}"
+            );
+            assert_eq!(attributes["conditional_removal_outcome"], outcome);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn checksum_for_missing_file_logs_not_found() {
+        init_test_filesystem();
+        let logger = global_capture();
+        let _context = LogContext::new("checksum_for_missing_file_logs_not_found");
+
+        let result = ManifestManager::checksum_and_size_for_file(
+            &BackupFileDesignator::CredentialVault,
+            "manifest_log_test/missing.bin",
+        );
+        assert!(matches!(result, Err(BackupError::InvalidFileForBackup(_))));
+        let (level, _, attributes) = logger.record(
+            "[checksum_for_missing_file_logs_not_found] Failed to load file for backup",
+        );
+        assert!(matches!(level, LogLevel::Error));
+        assert_eq!(attributes["designator"], "credential_vault");
+        assert_eq!(attributes["operation"], "checksum_for_manifest");
+        assert_eq!(attributes["file_read_failure"], "not_found");
+    }
+
+    #[test]
+    #[serial]
+    fn file_read_failure_logs_io_cause_without_path() {
+        let logger = global_capture();
+        let _context = LogContext::new("file_read_failure_logs_io_cause_without_path");
+        let path = "credential_vault/private-file.bin";
+        let error = FileSystemError::IoFailure(format!(
+            "failed to open file: {}",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        ));
+
+        ManifestManager::log_file_read_failure(
+            &BackupFileDesignator::CredentialVault,
+            path,
+            "checksum_for_manifest",
+            &error,
+        );
+
+        let (_, message, attributes) = logger.record(
+            "[file_read_failure_logs_io_cause_without_path] Failed to load file for backup",
+        );
+        assert_eq!(attributes["file_read_failure"], "io_error");
+        assert_eq!(attributes["error_message"], error.to_string());
+        assert!(!message.contains(path));
+        assert!(!attributes.values().any(|value| value.contains(path)));
     }
 
     #[test]
