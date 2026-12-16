@@ -657,15 +657,11 @@ impl ManifestManager {
         operation: &str,
         error: &FileSystemError,
     ) {
-        let (failure, error_message) = match error {
-            FileSystemError::FileDoesNotExist => {
-                ("not_found", "requested file does not exist")
-            }
-            FileSystemError::IoFailure(_) => ("io_error", "filesystem I/O failure"),
-            FileSystemError::NotInitialized => {
-                ("not_initialized", "filesystem not initialized")
-            }
-            FileSystemError::InvalidPath(_) => ("invalid_path", "invalid file path"),
+        let failure = match error {
+            FileSystemError::FileDoesNotExist => "not_found",
+            FileSystemError::IoFailure(_) => "io_error",
+            FileSystemError::NotInitialized => "not_initialized",
+            FileSystemError::InvalidPath(_) => "invalid_path",
         };
         log_message_with_attributes(
             LogLevel::Error,
@@ -674,7 +670,8 @@ impl ManifestManager {
                 let mut attributes = Self::file_log_attributes(designator, path);
                 attributes.insert("operation".to_owned(), operation.to_owned());
                 attributes.insert("file_read_failure".to_owned(), failure.to_owned());
-                attributes.insert("error_message".to_owned(), error_message.to_owned());
+                // Filesystem read errors use path-free OS errors and fixed validation messages.
+                attributes.insert("error_message".to_owned(), error.to_string());
                 attributes
             },
         );
@@ -923,6 +920,33 @@ mod tests {
         assert_eq!(attributes["designator"], "credential_vault");
         assert_eq!(attributes["operation"], "checksum_for_manifest");
         assert_eq!(attributes["file_read_failure"], "not_found");
+    }
+
+    #[test]
+    #[serial]
+    fn file_read_failure_logs_io_cause_without_path() {
+        let logger = global_capture();
+        let _context = LogContext::new("file_read_failure_logs_io_cause_without_path");
+        let path = "credential_vault/private-file.bin";
+        let error = FileSystemError::IoFailure(format!(
+            "failed to open file: {}",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        ));
+
+        ManifestManager::log_file_read_failure(
+            &BackupFileDesignator::CredentialVault,
+            path,
+            "checksum_for_manifest",
+            &error,
+        );
+
+        let (_, message, attributes) = logger.record(
+            "[file_read_failure_logs_io_cause_without_path] Failed to load file for backup",
+        );
+        assert_eq!(attributes["file_read_failure"], "io_error");
+        assert_eq!(attributes["error_message"], error.to_string());
+        assert!(!message.contains(path));
+        assert!(!attributes.values().any(|value| value.contains(path)));
     }
 
     #[test]
