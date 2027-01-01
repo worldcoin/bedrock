@@ -2591,9 +2591,9 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dryoc"
-version = "2.0.1"
+version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad3d4007e5ed8c528ec44bb8eed53bd89022e34103fed523d2eb0556b7183f31"
+checksum = "b200de55592cf23e769434a6332cde1ad04330f0970274f3aeabd29f3f793aaa"
 dependencies = [
  "curve25519-dalek 5.1.0",
  "getrandom 0.4.1",
